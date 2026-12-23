@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Baixar NimboServer
+        uses: actions/checkout@v4
+        with:
+          path: NimboServer
+
+      - name: Baixar NimboEngine
+        uses: actions/checkout@v4
+        with:
+          repository: hablocher/NimboEngine
+          path: NimboEngine
+
+      - name: Configurar e compilar NimboCoreNet (headless)
+        run: |
+          cmake -S NimboEngine -B NimboEngine/build `
+            -DNIMBO_USE_OGRE=OFF `
+            -DNIMBO_USE_JOLT=OFF `
+            -DNIMBO_BUILD_DEMOS=OFF `
+            -DNIMBO_BUILD_TESTS=OFF
+          cmake --build NimboEngine/build --config Release --target NimboCoreNet
+
+      - name: Configurar, compilar e testar NimboServer
+        run: |
+          cmake -S NimboServer -B NimboServer/build `
+            -DNimboEngine_DIR="${{ github.workspace }}/NimboEngine/build" `
+            -DNIMBO_SERVER_BUILD_TESTS=ON
+          cmake --build NimboServer/build --config Release --target NimboServer NimboServerTests
+          ctest --test-dir NimboServer/build -C Release --output-on-failure

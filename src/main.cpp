@@ -15,6 +15,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -51,12 +52,14 @@ void signalHandler(int) {
 
 void imprimirAjuda() {
     std::cout << "Uso: NimboServer [opções]\n"
+              << "  --config <arquivo.ini>      Carrega opções de arquivo key=value\n"
               << "  --name <nome>               Nome exibido no servidor (padrão: NimboServer)\n"
               << "  --max-connections <1..254>  Máximo de clientes simultâneos (padrão: 32)\n"
               << "  --max-players <1..8>        Máximo de jogadores por sessão (padrão: 8)\n"
               << "  --port <1..65535>           Porta UDP do servidor (padrão: 7777)\n"
               << "  --discovery-port <1..65535> Porta UDP de descoberta LAN (padrão: 7778)\n"
               << "  --no-lan-discovery          Desativa o anúncio automático por broadcast LAN\n"
+              << "  --metrics-interval <seg>    Log periódico de métricas em segundos (0 = desligado)\n"
               << "  --tick-rate <1..240>        Taxa de atualização em Hz (padrão: 20)\n"
               << "  --ticks <N>                 Encerra após N ticks (0 = contínuo)\n"
               << "  --help, -h                  Exibe esta ajuda\n";
@@ -65,10 +68,18 @@ void imprimirAjuda() {
 struct CliOptions {
     nimbo::server::ServerConfig server{};
     int maxTicks{0};
+    int metricsIntervalSeconds{0};
     bool showHelp{false};
     bool lanDiscovery{true};
     std::uint16_t discoveryPort{nimbo::networking::kDefaultLanDiscoveryPort};
 };
+
+std::string trimCopy(std::string_view sv) {
+    const auto first = sv.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) return {};
+    const auto last = sv.find_last_not_of(" \t\r\n");
+    return std::string(sv.substr(first, last - first + 1));
+}
 
 bool parseUint(std::string_view text, int minVal, int maxVal, int& outVal) {
     int parsed = 0;
@@ -77,6 +88,51 @@ bool parseUint(std::string_view text, int minVal, int maxVal, int& outVal) {
         return false;
     }
     outVal = parsed;
+    return true;
+}
+
+bool carregarArquivoConfig(const std::string& path, CliOptions& opts) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        std::cerr << "[ERROR] Não foi possível abrir arquivo de configuração: " << path << ".\n";
+        return false;
+    }
+    std::string line;
+    int lineNum = 0;
+    while (std::getline(file, line)) {
+        ++lineNum;
+        const std::string trimmed = trimCopy(line);
+        if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';') continue;
+        const auto eq = trimmed.find('=');
+        if (eq == std::string::npos) {
+            std::cerr << "[ERROR] Linha inválida em " << path << ":" << lineNum << " (esperado chave=valor).\n";
+            return false;
+        }
+        const std::string key = trimCopy(std::string_view(trimmed).substr(0, eq));
+        const std::string val = trimCopy(std::string_view(trimmed).substr(eq + 1));
+        int num = 0;
+        if (key == "name") {
+            opts.server.name = val;
+        } else if (key == "port" && parseUint(val, 1, 65535, num)) {
+            opts.server.port = static_cast<std::uint16_t>(num);
+        } else if (key == "max_connections" && parseUint(val, 1, 254, num)) {
+            opts.server.maxConnections = static_cast<std::uint16_t>(num);
+        } else if (key == "max_players" && parseUint(val, 1, 8, num)) {
+            opts.server.maxPlayersPerSession = static_cast<std::uint8_t>(num);
+        } else if (key == "tick_rate" && parseUint(val, 1, 240, num)) {
+            opts.server.tickRateHz = static_cast<std::uint16_t>(num);
+        } else if (key == "discovery_port" && parseUint(val, 1, 65535, num)) {
+            opts.discoveryPort = static_cast<std::uint16_t>(num);
+        } else if (key == "lan_discovery") {
+            opts.lanDiscovery = (val == "1" || val == "true" || val == "sim");
+        } else if (key == "metrics_interval" && parseUint(val, 0, 86400, num)) {
+            opts.metricsIntervalSeconds = num;
+        } else {
+            std::cerr << "[ERROR] Chave ou valor inválido em " << path << ":" << lineNum << ": " << key << ".\n";
+            return false;
+        }
+    }
+    nimbo::core::logInfo("NimboServer: configuração carregada de '" + path + "'.");
     return true;
 }
 
@@ -96,6 +152,17 @@ bool lerArgumentos(int argc, char* argv[], CliOptions& opts) {
         if (arg == "--help" || arg == "-h") {
             opts.showHelp = true;
             return true;
+        } else if (arg == "--config") {
+            const auto v = requireValue("--config");
+            if (v.empty() || !carregarArquivoConfig(std::string(v), opts)) return false;
+        } else if (arg == "--metrics-interval") {
+            const auto v = requireValue("--metrics-interval");
+            int val = 0;
+            if (v.empty() || !parseUint(v, 0, 86400, val)) {
+                std::cerr << "[ERROR] --metrics-interval deve ser um inteiro >= 0.\n";
+                return false;
+            }
+            opts.metricsIntervalSeconds = val;
         } else if (arg == "--no-lan-discovery") {
             opts.lanDiscovery = false;
         } else if (arg == "--discovery-port") {
@@ -212,13 +279,18 @@ int main(int argc, char* argv[]) {
     const auto tickDuration = std::chrono::microseconds(
         static_cast<std::int64_t>(fixedDt * 1'000'000.0F));
     auto nextTick = std::chrono::steady_clock::now();
+    const auto startTime = nextTick;
     auto nextBeacon = nextTick;
+    auto nextMetrics = (opts.metricsIntervalSeconds > 0)
+        ? (nextTick + std::chrono::seconds(opts.metricsIntervalSeconds))
+        : std::chrono::steady_clock::time_point::max();
 
     int executedTicks = 0;
     while (server.isRunning() && !gStopRequested.load() && (maxTicks == 0 || executedTicks < maxTicks)) {
+        const auto tickStart = std::chrono::steady_clock::now();
         server.tick(fixedDt);
-        ++executedTicks;
         const auto nowAfterTick = std::chrono::steady_clock::now();
+        ++executedTicks;
         if (advertiser.isRunning() && nowAfterTick >= nextBeacon) {
             nimbo::networking::LanServerInfo beacon;
             beacon.gamePort = config.port;
@@ -228,6 +300,16 @@ int main(int argc, char* argv[]) {
             beacon.serverName = config.name;
             (void)advertiser.broadcast(beacon);
             nextBeacon = nowAfterTick + std::chrono::seconds(2);
+        }
+        if (opts.metricsIntervalSeconds > 0 && nowAfterTick >= nextMetrics) {
+            const auto uptimeSec = std::chrono::duration_cast<std::chrono::seconds>(nowAfterTick - startTime).count();
+            const auto tickUs = std::chrono::duration_cast<std::chrono::microseconds>(nowAfterTick - tickStart).count();
+            nimbo::core::logInfo("NimboServer [METRICAS] uptime=" + std::to_string(uptimeSec) + "s" +
+                                 " | conexoes=" + std::to_string(server.playerCount()) + "/" + std::to_string(config.maxConnections) +
+                                 " | salas=" + std::to_string(server.sessionCount()) +
+                                 " | ticks=" + std::to_string(executedTicks) +
+                                 " | ultimo_tick=" + std::to_string(tickUs) + "us");
+            nextMetrics = nowAfterTick + std::chrono::seconds(opts.metricsIntervalSeconds);
         }
         nextTick += tickDuration;
         if (!gStopRequested.load() && (maxTicks == 0 || executedTicks < maxTicks)) {
