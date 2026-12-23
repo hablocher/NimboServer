@@ -1,0 +1,34 @@
+PROJECT_NAME           = "Nimbo Server"
+PROJECT_BRIEF          = "Documentação do servidor dedicado headless (Lobby + Relay V1)"
+PROJECT_NUMBER         = 0.1.0
+OUTPUT_DIRECTORY       = ../build/docs
+OUTPUT_LANGUAGE        = Portuguese
+
+INPUT                  = ../src ../README.md
+RECURSIVE              = YES
+FILE_PATTERNS          = *.h *.hpp *.cpp *.md
+EXCLUDE_PATTERNS       = */build/* */_deps/* */tests/*
+
+USE_MDFILE_AS_MAINPAGE = ../README.md
+MARKDOWN_SUPPORT       = YES
+FULL_PATH_NAMES        = NO
+STRIP_FROM_PATH        = ..
+SOURCE_BROWSER         = YES
+INLINE_SOURCES         = NO
+
+GENERATE_HTML          = YES
+HTML_OUTPUT            = html
+USE_MATHJAX            = YES
+MATHJAX_VERSION        = MathJax_3
+MATHJAX_FORMAT         = chtml
+MATHJAX_RELPATH        = https://cdn.jsdelivr.net/npm/mathjax@3/es5
+GENERATE_LATEX         = NO
+GENERATE_XML           = NO
+GENERATE_MAN           = NO
+
+EXTRACT_ALL            = YES
+WARN_IF_UNDOCUMENTED   = NO
+WARN_IF_DOC_ERROR      = YES
+QUIET                  = YES
+
+HAVE_DOT               = NO
