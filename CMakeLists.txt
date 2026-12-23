@@ -28,7 +28,7 @@ target_include_directories(NimboServerLib
 
 target_link_libraries(NimboServerLib
     PUBLIC
-        Nimbo::Engine)
+        Nimbo::CoreNet)
 
 target_compile_features(NimboServerLib PUBLIC cxx_std_20)
 
@@ -38,12 +38,9 @@ add_executable(NimboServer
 target_link_libraries(NimboServer
     PRIVATE
         NimboServerLib
-        Nimbo::Engine)
+        Nimbo::CoreNet)
 
 target_compile_features(NimboServer PRIVATE cxx_std_20)
-
-# Copia a DLL/SO e dependências de runtime da NimboEngine para o diretório de saída.
-nimbo_copy_engine_runtime(NimboServer)
 
 if(NIMBO_SERVER_BUILD_TESTS)
     include(CTest)
@@ -55,10 +52,9 @@ if(NIMBO_SERVER_BUILD_TESTS)
     target_link_libraries(NimboServerTests
         PRIVATE
             NimboServerLib
-            Nimbo::Engine)
+            Nimbo::CoreNet)
 
     target_compile_features(NimboServerTests PRIVATE cxx_std_20)
-    nimbo_copy_engine_runtime(NimboServerTests)
 
     add_test(NAME NimboServerTests COMMAND NimboServerTests)
     set_tests_properties(NimboServerTests PROPERTIES
