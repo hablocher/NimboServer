@@ -30,8 +30,8 @@ bool DedicatedServer::start() {
         return false;
     }
 
-    // O servidor aceita até `maxConnections` (padrão 32) conexões globais.
-    const std::uint8_t transportCap = static_cast<std::uint8_t>(std::min<std::uint16_t>(config_.maxConnections, 255));
+    // O servidor headless não conta como jogador: solicita maxConnections + 1 slots no transporte.
+    const std::uint8_t transportCap = static_cast<std::uint8_t>(std::min<std::uint32_t>(static_cast<std::uint32_t>(config_.maxConnections) + 1U, 255U));
     const networking::SessionDescription desc{config_.name, transportCap, config_.port};
     if (!session_->host(desc)) {
         core::logError("NimboServer: falha ao hospedar servidor '" + config_.name + "'.");
@@ -406,19 +406,30 @@ void DedicatedServer::integratePlayers(float deltaSeconds) {
 
 void DedicatedServer::broadcastSnapshots() {
     if (players_.empty()) return;
-    for (const auto& [_, player] : players_) {
-        const networking::PlayerSnapshotPacket snap{
-            currentTick_,
-            player.peerId,
-            player.x,
-            player.y,
-            player.z,
-            player.yaw,
-            player.pitch,
-            player.health
-        };
-        const auto bytes = networking::encodePlayerSnapshot(snap, nextSequence_++);
-        session_->broadcast(networking::NetworkChannel::UnreliableState, bytes, false);
+    // Isola snapshots por sala para evitar vazamento de posição entre sessões e reduzir banda.
+    for (const auto& [_, room] : sessions_) {
+        if (room.members.size() < 2) continue;
+        for (const auto sourcePeer : room.members) {
+            const auto playerIt = players_.find(sourcePeer);
+            if (playerIt == players_.end()) continue;
+            const auto& player = playerIt->second;
+            const networking::PlayerSnapshotPacket snap{
+                currentTick_,
+                player.peerId,
+                player.x,
+                player.y,
+                player.z,
+                player.yaw,
+                player.pitch,
+                player.health
+            };
+            const auto bytes = networking::encodePlayerSnapshot(snap, nextSequence_++);
+            for (const auto targetPeer : room.members) {
+                if (targetPeer != sourcePeer) {
+                    session_->send(targetPeer, networking::NetworkChannel::UnreliableState, bytes, false);
+                }
+            }
+        }
     }
 }
 

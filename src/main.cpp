@@ -9,7 +9,10 @@
 #include "nimbo/networking/LoopbackNetworkSession.h"
 
 #include <algorithm>
+#include <atomic>
+#include <charconv>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -29,25 +32,108 @@
 
 namespace {
 
-nimbo::server::ServerConfig lerArgumentos(int argc, char* argv[], int& maxTicks) {
-    nimbo::server::ServerConfig config;
+std::atomic<bool> gStopRequested{false};
+
+#ifdef _WIN32
+BOOL WINAPI consoleCtrlHandler(DWORD signal) {
+    if (signal == CTRL_C_EVENT || signal == CTRL_BREAK_EVENT || signal == CTRL_CLOSE_EVENT) {
+        gStopRequested.store(true);
+        return TRUE;
+    }
+    return FALSE;
+}
+#else
+void signalHandler(int) {
+    gStopRequested.store(true);
+}
+#endif
+
+void imprimirAjuda() {
+    std::cout << "Uso: NimboServer [opções]\n"
+              << "  --name <nome>               Nome exibido no servidor (padrão: NimboServer)\n"
+              << "  --max-connections <1..254>  Máximo de clientes simultâneos (padrão: 32)\n"
+              << "  --max-players <1..8>        Máximo de jogadores por sessão (padrão: 8)\n"
+              << "  --port <1..65535>           Porta UDP do servidor (padrão: 7777)\n"
+              << "  --tick-rate <1..240>        Taxa de atualização em Hz (padrão: 20)\n"
+              << "  --ticks <N>                 Encerra após N ticks (0 = contínuo)\n"
+              << "  --help, -h                  Exibe esta ajuda\n";
+}
+
+bool parseUint(std::string_view text, int minVal, int maxVal, int& outVal) {
+    int parsed = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+    if (ec != std::errc{} || ptr != text.data() + text.size() || parsed < minVal || parsed > maxVal) {
+        return false;
+    }
+    outVal = parsed;
+    return true;
+}
+
+bool lerArgumentos(int argc, char* argv[], nimbo::server::ServerConfig& config, int& maxTicks, bool& showHelp) {
+    showHelp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--name" && i + 1 < argc) {
-            config.name = argv[++i];
-        } else if (arg == "--max-connections" && i + 1 < argc) {
-            config.maxConnections = static_cast<std::uint16_t>(std::clamp(std::atoi(argv[++i]), 1, 255));
-        } else if (arg == "--max-players" && i + 1 < argc) {
-            config.maxPlayersPerSession = static_cast<std::uint8_t>(std::clamp(std::atoi(argv[++i]), 1, 8));
-        } else if (arg == "--port" && i + 1 < argc) {
-            config.port = static_cast<std::uint16_t>(std::max(1, std::atoi(argv[++i])));
-        } else if (arg == "--tick-rate" && i + 1 < argc) {
-            config.tickRateHz = static_cast<std::uint16_t>(std::max(1, std::atoi(argv[++i])));
-        } else if (arg == "--ticks" && i + 1 < argc) {
-            maxTicks = std::max(0, std::atoi(argv[++i]));
+        auto requireValue = [&](const char* flag) -> std::string_view {
+            if (i + 1 >= argc) {
+                std::cerr << "[ERROR] Valor ausente para " << flag << ".\n";
+                return {};
+            }
+            return argv[++i];
+        };
+
+        if (arg == "--help" || arg == "-h") {
+            showHelp = true;
+            return true;
+        } else if (arg == "--name") {
+            const auto v = requireValue("--name");
+            if (v.empty()) return false;
+            config.name = std::string(v);
+        } else if (arg == "--max-connections") {
+            const auto v = requireValue("--max-connections");
+            int val = 0;
+            if (v.empty() || !parseUint(v, 1, 254, val)) {
+                std::cerr << "[ERROR] --max-connections deve ser um inteiro entre 1 e 254.\n";
+                return false;
+            }
+            config.maxConnections = static_cast<std::uint16_t>(val);
+        } else if (arg == "--max-players") {
+            const auto v = requireValue("--max-players");
+            int val = 0;
+            if (v.empty() || !parseUint(v, 1, 8, val)) {
+                std::cerr << "[ERROR] --max-players deve ser um inteiro entre 1 e 8.\n";
+                return false;
+            }
+            config.maxPlayersPerSession = static_cast<std::uint8_t>(val);
+        } else if (arg == "--port") {
+            const auto v = requireValue("--port");
+            int val = 0;
+            if (v.empty() || !parseUint(v, 1, 65535, val)) {
+                std::cerr << "[ERROR] --port deve ser um inteiro entre 1 e 65535.\n";
+                return false;
+            }
+            config.port = static_cast<std::uint16_t>(val);
+        } else if (arg == "--tick-rate") {
+            const auto v = requireValue("--tick-rate");
+            int val = 0;
+            if (v.empty() || !parseUint(v, 1, 240, val)) {
+                std::cerr << "[ERROR] --tick-rate deve ser um inteiro entre 1 e 240.\n";
+                return false;
+            }
+            config.tickRateHz = static_cast<std::uint16_t>(val);
+        } else if (arg == "--ticks") {
+            const auto v = requireValue("--ticks");
+            int val = 0;
+            if (v.empty() || !parseUint(v, 0, 1000000000, val)) {
+                std::cerr << "[ERROR] --ticks deve ser um inteiro >= 0.\n";
+                return false;
+            }
+            maxTicks = val;
+        } else {
+            std::cerr << "[ERROR] Argumento desconhecido: " << arg << " (use --help).\n";
+            return false;
         }
     }
-    return config;
+    return true;
 }
 
 } // namespace
@@ -56,9 +142,21 @@ int main(int argc, char* argv[]) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
+    SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
+#else
+    std::signal(SIGINT, signalHandler);
+    std::signal(SIGTERM, signalHandler);
 #endif
     int maxTicks = 0; // 0 = execução contínua até encerramento externo (Ctrl+C).
-    const auto config = lerArgumentos(argc, argv, maxTicks);
+    bool showHelp = false;
+    nimbo::server::ServerConfig config;
+    if (!lerArgumentos(argc, argv, config, maxTicks, showHelp)) {
+        return 1;
+    }
+    if (showHelp) {
+        imprimirAjuda();
+        return 0;
+    }
 
     std::unique_ptr<nimbo::networking::INetworkSession> session;
     if (nimbo::networking::isEnetAvailable()) {
@@ -79,15 +177,23 @@ int main(int argc, char* argv[]) {
               << " (Ctrl+C para encerrar).\n" << std::flush;
 
     const float fixedDt = 1.0F / static_cast<float>(config.tickRateHz);
-    const auto sleepDuration = std::chrono::microseconds(
+    const auto tickDuration = std::chrono::microseconds(
         static_cast<std::int64_t>(fixedDt * 1'000'000.0F));
+    auto nextTick = std::chrono::steady_clock::now();
 
     int executedTicks = 0;
-    while (server.isRunning() && (maxTicks == 0 || executedTicks < maxTicks)) {
+    while (server.isRunning() && !gStopRequested.load() && (maxTicks == 0 || executedTicks < maxTicks)) {
         server.tick(fixedDt);
         ++executedTicks;
-        if (maxTicks == 0 || executedTicks < maxTicks) {
-            std::this_thread::sleep_for(sleepDuration);
+        nextTick += tickDuration;
+        if (!gStopRequested.load() && (maxTicks == 0 || executedTicks < maxTicks)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (nextTick > now) {
+                std::this_thread::sleep_until(nextTick);
+            } else {
+                // Evita acúmulo de atraso caso um tick demore mais que o orçamento.
+                nextTick = now;
+            }
         }
     }
 

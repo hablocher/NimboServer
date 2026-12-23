@@ -270,6 +270,33 @@ void testarCaminhosDeErroEEntrada() {
               "Host criar nova sala deve encerrar a anterior");
 
     server.stop();
+
+    // 5. Verifica que maxConnections=2 no servidor headless aceita exatamente 2 clientes remotos
+    // e rejeita o 3º com JoinRejected.
+    {
+        auto hubCap = std::make_shared<LoopbackNetworkHub>();
+        auto hostCap = std::make_unique<LoopbackNetworkSession>(hubCap, "loopback://cap-test");
+        ServerConfig capCfg;
+        capCfg.name = "Cap Test";
+        capCfg.maxConnections = 2;
+        capCfg.maxPlayersPerSession = 2;
+        capCfg.port = 7779;
+        capCfg.tickRateHz = 20;
+
+        DedicatedServer capServer(capCfg, std::move(hostCap));
+        verificar(capServer.start(), "Servidor cap deve iniciar");
+
+        LoopbackNetworkSession a(hubCap, "loopback://cap-test");
+        LoopbackNetworkSession b(hubCap, "loopback://cap-test");
+        LoopbackNetworkSession c(hubCap, "loopback://cap-test");
+        verificar(a.connect("loopback://cap-test"), "a conecta");
+        verificar(b.connect("loopback://cap-test"), "b conecta");
+        verificar(!c.connect("loopback://cap-test"), "c deve ser bloqueado no transporte quando maxConnections=2");
+        capServer.tick(0.05F);
+
+        verificar(capServer.playerCount() == 2, "Servidor headless com maxConnections=2 deve aceitar 2 clientes");
+        capServer.stop();
+    }
 }
 
 } // namespace
