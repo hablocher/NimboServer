@@ -152,11 +152,132 @@ void testarLobbyERelay() {
     server.stop();
 }
 
+void testarCaminhosDeErroEEntrada() {
+    using namespace nimbo::networking;
+    using namespace nimbo::server;
+
+    // 1. start() sem sessão deve retornar false.
+    {
+        ServerConfig cfg;
+        cfg.name = "Sem Sessao";
+        DedicatedServer semSessao(cfg, nullptr);
+        verificar(!semSessao.start(), "Servidor sem sessão de rede não deve iniciar");
+    }
+
+    // 2. Host que não permite abrir porta / falha ao hospedar (duplicado no mesmo endereço).
+    auto hub = std::make_shared<LoopbackNetworkHub>();
+    auto hostSessao = std::make_unique<LoopbackNetworkSession>(hub, "loopback://edge-test");
+
+    ServerConfig config;
+    config.name = "NimboServer Edge";
+    config.maxConnections = 4;
+    config.maxPlayersPerSession = 2;
+    config.port = 7778;
+    config.tickRateHz = 20;
+
+    DedicatedServer server(config, std::move(hostSessao));
+    verificar(server.start(), "Servidor edge deve iniciar");
+
+    LoopbackNetworkSession c1(hub, "loopback://edge-test");
+    LoopbackNetworkSession c2(hub, "loopback://edge-test");
+    LoopbackNetworkSession c3(hub, "loopback://edge-test");
+    verificar(c1.connect("loopback://edge-test"), "c1 conecta");
+    verificar(c2.connect("loopback://edge-test"), "c2 conecta");
+    verificar(c3.connect("loopback://edge-test"), "c3 conecta no transporte");
+    server.tick(0.05F);
+
+    verificar(server.playerCount() == 3, "Servidor deve aceitar 3 clientes dentro de maxConnections=4");
+    verificar(server.findPlayer(c1.localPeerId()) != nullptr, "findPlayer deve localizar c1");
+    verificar(server.findPlayer(9999) == nullptr, "findPlayer deve retornar nullptr para peer inexistente");
+
+    (void)c1.poll();
+    (void)c2.poll();
+    (void)c3.poll();
+
+    // 3. Pacote inválido e PlayerInput malformado / válido
+    c1.send(kHostPeerId, NetworkChannel::ReliableEvents, {0x01, 0x02}, true);
+    PlayerInputPacket input{1, 1.0F, 0.5F, 0.25F, -0.1F, 0};
+    c1.send(kHostPeerId, NetworkChannel::UnreliableState, encodePlayerInput(input, 1), false);
+    server.tick(0.1F);
+    const auto* p1 = server.findPlayer(c1.localPeerId());
+    verificar(p1 != nullptr && (p1->x != 0.0F || p1->z != 0.0F), "PlayerInput válido deve mover o jogador no tick");
+
+    // 4. CreateSession inválido e JoinSession inválido / inexistente / versão errada / duplicado / sala cheia
+    c1.send(kHostPeerId, NetworkChannel::ReliableEvents,
+            {static_cast<std::uint8_t>(LobbyMessageType::CreateSession)}, true);
+    c1.send(kHostPeerId, NetworkChannel::ReliableEvents,
+            {static_cast<std::uint8_t>(LobbyMessageType::JoinSession)}, true);
+    server.tick(0.05F);
+
+    CreateSessionRequest req{"Sala Dupla", "folklore", "0.3.0", "mapa.map", 0x1111U, 2, true};
+    c1.send(kHostPeerId, NetworkChannel::ReliableEvents, encodeCreateSession(req, 2), true);
+    server.tick(0.05F);
+    std::string codigo;
+    for (const auto& ev : c1.poll()) {
+        SessionMetadata meta{};
+        if (decodeSessionCreated(ev.payload, meta)) codigo = meta.sessionId;
+    }
+    verificar(!codigo.empty(), "Sala dupla deve ser criada");
+
+    // Join inexistente
+    JoinSessionRequest joinInex{"ZZZ-ZZZ", "folklore", "0.3.0", 0x1111U};
+    c2.send(kHostPeerId, NetworkChannel::ReliableEvents, encodeJoinSession(joinInex, 3), true);
+    // Join versão incompatível
+    JoinSessionRequest joinVersao{codigo, "folklore", "9.9.9", 0x1111U};
+    c2.send(kHostPeerId, NetworkChannel::ReliableEvents, encodeJoinSession(joinVersao, 4), true);
+    // Join duplicado pelo host (c1)
+    JoinSessionRequest joinDup{codigo, "folklore", "0.3.0", 0x1111U};
+    c1.send(kHostPeerId, NetworkChannel::ReliableEvents, encodeJoinSession(joinDup, 5), true);
+    // Join válido por c2 (enche a sala 2/2)
+    c2.send(kHostPeerId, NetworkChannel::ReliableEvents, encodeJoinSession(joinDup, 6), true);
+    // Join de c3 em sala cheia deve ser rejeitado
+    c3.send(kHostPeerId, NetworkChannel::ReliableEvents, encodeJoinSession(joinDup, 7), true);
+    server.tick(0.05F);
+    bool c3Rejeitado = false;
+    for (const auto& ev : c3.poll()) {
+        std::string motivo;
+        if (decodeJoinRejected(ev.payload, motivo)) c3Rejeitado = true;
+    }
+    verificar(c3Rejeitado, "c3 deve ser rejeitado quando a sala estiver cheia (2/2)");
+    (void)c1.poll();
+    (void)c2.poll();
+
+    // Relay direcionado de c1 para c2
+    RelayPacket relayDireto{codigo, c1.localPeerId(), c2.localPeerId(), {9, 8, 7}};
+    c1.send(kHostPeerId, NetworkChannel::UnreliableState, encodeRelayPacket(relayDireto, 7), false);
+    server.tick(0.05F);
+    bool recebeuDireto = false;
+    for (const auto& ev : c2.poll()) {
+        RelayPacket out{};
+        if (decodeRelayPacket(ev.payload, out) && out.data.size() == 3 && out.data[0] == 9) {
+            recebeuDireto = true;
+        }
+    }
+    verificar(recebeuDireto, "Relay direcionado deve chegar apenas ao destinatário da mesma sala");
+
+    // c2 sai via LeaveSession (não encerra sala)
+    c2.send(kHostPeerId, NetworkChannel::ReliableEvents, encodeLeaveSession(8), true);
+    server.tick(0.05F);
+    const auto* salaAposSaida = server.findSession(codigo);
+    verificar(salaAposSaida != nullptr && salaAposSaida->playerCount == 1,
+              "LeaveSession de membro não-host deve manter a sala aberta");
+
+    // c1 cria outra sala estando já em uma sala (removePlayerFromSession automático)
+    CreateSessionRequest req2{"Sala Nova", "folklore", "0.3.0", "mapa.map", 0x1111U, 2, true};
+    c1.send(kHostPeerId, NetworkChannel::ReliableEvents, encodeCreateSession(req2, 9), true);
+    server.tick(0.05F);
+    verificar(server.findSession(codigo) == nullptr && server.sessionCount() == 1,
+              "Host criar nova sala deve encerrar a anterior");
+
+    server.stop();
+}
+
 } // namespace
 
 int main() {
     try {
         testarLobbyERelay();
+        testarCaminhosDeErroEEntrada();
         std::cout << "NimboServerTests: OK\n";
         return 0;
     } catch (const std::exception& erro) {
