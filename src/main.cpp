@@ -6,6 +6,7 @@
 
 #include "nimbo/core/Logger.h"
 #include "nimbo/networking/EnetNetworkSession.h"
+#include "nimbo/networking/LanDiscovery.h"
 #include "nimbo/networking/LoopbackNetworkSession.h"
 
 #include <algorithm>
@@ -54,10 +55,20 @@ void imprimirAjuda() {
               << "  --max-connections <1..254>  Máximo de clientes simultâneos (padrão: 32)\n"
               << "  --max-players <1..8>        Máximo de jogadores por sessão (padrão: 8)\n"
               << "  --port <1..65535>           Porta UDP do servidor (padrão: 7777)\n"
+              << "  --discovery-port <1..65535> Porta UDP de descoberta LAN (padrão: 7778)\n"
+              << "  --no-lan-discovery          Desativa o anúncio automático por broadcast LAN\n"
               << "  --tick-rate <1..240>        Taxa de atualização em Hz (padrão: 20)\n"
               << "  --ticks <N>                 Encerra após N ticks (0 = contínuo)\n"
               << "  --help, -h                  Exibe esta ajuda\n";
 }
+
+struct CliOptions {
+    nimbo::server::ServerConfig server{};
+    int maxTicks{0};
+    bool showHelp{false};
+    bool lanDiscovery{true};
+    std::uint16_t discoveryPort{nimbo::networking::kDefaultLanDiscoveryPort};
+};
 
 bool parseUint(std::string_view text, int minVal, int maxVal, int& outVal) {
     int parsed = 0;
@@ -69,8 +80,9 @@ bool parseUint(std::string_view text, int minVal, int maxVal, int& outVal) {
     return true;
 }
 
-bool lerArgumentos(int argc, char* argv[], nimbo::server::ServerConfig& config, int& maxTicks, bool& showHelp) {
-    showHelp = false;
+bool lerArgumentos(int argc, char* argv[], CliOptions& opts) {
+    opts.showHelp = false;
+    auto& config = opts.server;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         auto requireValue = [&](const char* flag) -> std::string_view {
@@ -82,8 +94,18 @@ bool lerArgumentos(int argc, char* argv[], nimbo::server::ServerConfig& config, 
         };
 
         if (arg == "--help" || arg == "-h") {
-            showHelp = true;
+            opts.showHelp = true;
             return true;
+        } else if (arg == "--no-lan-discovery") {
+            opts.lanDiscovery = false;
+        } else if (arg == "--discovery-port") {
+            const auto v = requireValue("--discovery-port");
+            int val = 0;
+            if (v.empty() || !parseUint(v, 1, 65535, val)) {
+                std::cerr << "[ERROR] --discovery-port deve ser um inteiro entre 1 e 65535.\n";
+                return false;
+            }
+            opts.discoveryPort = static_cast<std::uint16_t>(val);
         } else if (arg == "--name") {
             const auto v = requireValue("--name");
             if (v.empty()) return false;
@@ -127,7 +149,7 @@ bool lerArgumentos(int argc, char* argv[], nimbo::server::ServerConfig& config, 
                 std::cerr << "[ERROR] --ticks deve ser um inteiro >= 0.\n";
                 return false;
             }
-            maxTicks = val;
+            opts.maxTicks = val;
         } else {
             std::cerr << "[ERROR] Argumento desconhecido: " << arg << " (use --help).\n";
             return false;
@@ -147,16 +169,16 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, signalHandler);
     std::signal(SIGTERM, signalHandler);
 #endif
-    int maxTicks = 0; // 0 = execução contínua até encerramento externo (Ctrl+C).
-    bool showHelp = false;
-    nimbo::server::ServerConfig config;
-    if (!lerArgumentos(argc, argv, config, maxTicks, showHelp)) {
+    CliOptions opts;
+    if (!lerArgumentos(argc, argv, opts)) {
         return 1;
     }
-    if (showHelp) {
+    if (opts.showHelp) {
         imprimirAjuda();
         return 0;
     }
+    const auto& config = opts.server;
+    const int maxTicks = opts.maxTicks;
 
     std::unique_ptr<nimbo::networking::INetworkSession> session;
     if (nimbo::networking::isEnetAvailable()) {
@@ -173,6 +195,16 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    nimbo::networking::LanDiscoveryAdvertiser advertiser;
+    if (opts.lanDiscovery) {
+        if (advertiser.start(opts.discoveryPort)) {
+            nimbo::core::logInfo("NimboServer: descoberta LAN ativa na porta UDP " +
+                                 std::to_string(opts.discoveryPort) + ".");
+        } else {
+            nimbo::core::logWarning("NimboServer: não foi possível ativar descoberta LAN.");
+        }
+    }
+
     std::cout << "NimboServer aguardando clientes em 0.0.0.0:" << config.port
               << " (Ctrl+C para encerrar).\n" << std::flush;
 
@@ -180,11 +212,23 @@ int main(int argc, char* argv[]) {
     const auto tickDuration = std::chrono::microseconds(
         static_cast<std::int64_t>(fixedDt * 1'000'000.0F));
     auto nextTick = std::chrono::steady_clock::now();
+    auto nextBeacon = nextTick;
 
     int executedTicks = 0;
     while (server.isRunning() && !gStopRequested.load() && (maxTicks == 0 || executedTicks < maxTicks)) {
         server.tick(fixedDt);
         ++executedTicks;
+        const auto nowAfterTick = std::chrono::steady_clock::now();
+        if (advertiser.isRunning() && nowAfterTick >= nextBeacon) {
+            nimbo::networking::LanServerInfo beacon;
+            beacon.gamePort = config.port;
+            beacon.playerCount = static_cast<std::uint16_t>(server.playerCount());
+            beacon.maxConnections = config.maxConnections;
+            beacon.activeSessions = static_cast<std::uint16_t>(server.sessionCount());
+            beacon.serverName = config.name;
+            (void)advertiser.broadcast(beacon);
+            nextBeacon = nowAfterTick + std::chrono::seconds(2);
+        }
         nextTick += tickDuration;
         if (!gStopRequested.load() && (maxTicks == 0 || executedTicks < maxTicks)) {
             const auto now = std::chrono::steady_clock::now();
@@ -197,6 +241,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    advertiser.stop();
     server.stop();
     std::cout << "NimboServer finalizado apos " << executedTicks << " tick(s).\n";
     return 0;
