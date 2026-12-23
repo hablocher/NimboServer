@@ -1,17 +1,15 @@
 # NimboServer
 
-Servidor dedicado autoritativo (*headless*) construído sobre a **NimboEngine**.
+Servidor dedicado **V1 (Lobby + Relay por código de sessão)** construído sobre a **NimboEngine**.
 
-O projeto foi isolado em repositório próprio para manter a separação entre:
-- **NimboEngine** (engine pública e contratos de rede/simulação);
-- **NimboServer** (servidor dedicado sem janela/renderizador);
-- **Jogos clientes** (ex.: `NimboFolkloreAdvanced`).
-
-## Estado atual
-
-- Loop autoritativo de tick fixo (`DedicatedServer`) com suporte a configuração via linha de comando (`--name`, `--max-players`, `--port`, `--tick-rate`, `--ticks`).
-- Protocolo binário versionado (`Welcome`, `PlayerInput`, `PlayerSnapshot`, `ServerNotice`, `DestructionEvent`) fornecido pela `NimboEngine`.
-- Transporte inicial em memória (`LoopbackNetworkSession`) pronto para testes determinísticos no `ctest`; o backend UDP real (**ENet** atrás de PIMPL) poderá ser plugado sem alterar a lógica do servidor.
+Projetado para redes locais (LAN) sem precisar carregar mapas nem assets no servidor:
+- **Até 32 conexões simultâneas** no servidor (`--max-connections 32`).
+- **Até 8 jogadores por sessão** (`--max-players 8`).
+- **Códigos curtos de sessão** no formato `XXX-XXX` (sem caracteres ambíguos `0/O/1/I`).
+- **Compatibilidade garantida:** valida `gameId`, `gameVersion` e `mapHash` antes de permitir entrada em uma sala.
+- **Broadcast de salas públicas:** anuncia criação, atualização e encerramento para que os clientes listem/selecionem sessões pela interface.
+- **Isolamento estrito de relay:** pacotes só são repassados entre peers da mesma sessão; o criador da sala atua como host lógico (IA, chefes Lua e regras do jogo).
+- **Evolução futura:** o contrato `INetworkSession` permite plugar **ENet** (UDP/LAN) e futuramente **Steam Networking** sem alterar o núcleo do servidor.
 
 ## Como compilar e testar
 
@@ -26,5 +24,5 @@ O CMake detecta automaticamente `../NimboEngine/build` (ou `../NimboEngine/insta
 ## Execução rápida (smoke)
 
 ```powershell
-.\build\Debug\NimboServer.exe --name "Santuario LAN" --max-players 8 --tick-rate 20 --ticks 5
+.\build\Debug\NimboServer.exe --name "Santuario LAN" --max-connections 32 --max-players 8 --tick-rate 20 --ticks 5
 ```

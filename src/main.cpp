@@ -1,12 +1,13 @@
 /**
  * @file
- * @brief Ponto de entrada do servidor dedicado headless NimboServer.
+ * @brief Ponto de entrada do servidor dedicado headless NimboServer (V1 Lobby + Relay).
  */
 #include "DedicatedServer.h"
 
 #include "nimbo/core/Logger.h"
 #include "nimbo/networking/LoopbackNetworkSession.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -23,8 +24,10 @@ nimbo::server::ServerConfig lerArgumentos(int argc, char* argv[], int& maxTicks)
         const std::string_view arg = argv[i];
         if (arg == "--name" && i + 1 < argc) {
             config.name = argv[++i];
+        } else if (arg == "--max-connections" && i + 1 < argc) {
+            config.maxConnections = static_cast<std::uint16_t>(std::clamp(std::atoi(argv[++i]), 1, 255));
         } else if (arg == "--max-players" && i + 1 < argc) {
-            config.maxPlayers = static_cast<std::uint8_t>(std::max(1, std::atoi(argv[++i])));
+            config.maxPlayersPerSession = static_cast<std::uint8_t>(std::clamp(std::atoi(argv[++i]), 1, 8));
         } else if (arg == "--port" && i + 1 < argc) {
             config.port = static_cast<std::uint16_t>(std::max(1, std::atoi(argv[++i])));
         } else if (arg == "--tick-rate" && i + 1 < argc) {
@@ -42,7 +45,7 @@ int main(int argc, char* argv[]) {
     int maxTicks = 0; // 0 = execução contínua até encerramento externo.
     const auto config = lerArgumentos(argc, argv, maxTicks);
 
-    // Backend loopback inicial; o próximo backend UDP (ENet) será plugado sem alterar DedicatedServer.
+    // Backend loopback inicial; o transporte UDP (ENet/LAN) ou Steam Networking entra sem alterar DedicatedServer.
     auto hub = std::make_shared<nimbo::networking::LoopbackNetworkHub>();
     auto session = std::make_unique<nimbo::networking::LoopbackNetworkSession>(hub, "loopback://nimbo-server");
 

@@ -1,6 +1,6 @@
 /**
  * @file
- * @brief Implementação do loop autoritativo de tick fixo do NimboServer.
+ * @brief Implementação do servidor dedicado V1 (Lobby + Relay por código de sessão) do NimboServer.
  */
 #include "DedicatedServer.h"
 
@@ -14,7 +14,9 @@ namespace nimbo::server {
 DedicatedServer::DedicatedServer(ServerConfig config, std::unique_ptr<networking::INetworkSession> session)
     : config_(std::move(config)), session_(std::move(session)) {
     if (config_.tickRateHz == 0) config_.tickRateHz = 20;
-    if (config_.maxPlayers == 0) config_.maxPlayers = 1;
+    if (config_.maxConnections == 0) config_.maxConnections = networking::kDefaultMaxServerConnections;
+    config_.maxPlayersPerSession = std::clamp<std::uint8_t>(
+        config_.maxPlayersPerSession, 1, networking::kMaxPlayersPerSession);
 }
 
 DedicatedServer::~DedicatedServer() {
@@ -28,16 +30,21 @@ bool DedicatedServer::start() {
         return false;
     }
 
-    const networking::SessionDescription desc{config_.name, config_.maxPlayers, config_.port};
+    // O servidor aceita até `maxConnections` (padrão 32) conexões globais.
+    const std::uint8_t transportCap = static_cast<std::uint8_t>(std::min<std::uint16_t>(config_.maxConnections, 255));
+    const networking::SessionDescription desc{config_.name, transportCap, config_.port};
     if (!session_->host(desc)) {
-        core::logError("NimboServer: falha ao hospedar sessão '" + config_.name + "'.");
+        core::logError("NimboServer: falha ao hospedar servidor '" + config_.name + "'.");
         return false;
     }
 
     running_ = true;
     currentTick_ = 0;
     players_.clear();
-    core::logInfo("NimboServer iniciado: '" + config_.name + "' | max=" + std::to_string(config_.maxPlayers) +
+    sessions_.clear();
+    core::logInfo("NimboServer V1 (Lobby+Relay) iniciado: '" + config_.name +
+                  "' | conexoes_max=" + std::to_string(config_.maxConnections) +
+                  " | jogadores_por_sala=" + std::to_string(config_.maxPlayersPerSession) +
                   " | porta=" + std::to_string(config_.port) +
                   " | tick=" + std::to_string(config_.tickRateHz) + " Hz");
     return true;
@@ -51,6 +58,7 @@ void DedicatedServer::stop() {
         session_->disconnect();
     }
     players_.clear();
+    sessions_.clear();
     running_ = false;
     core::logInfo("NimboServer encerrado.");
 }
@@ -84,7 +92,20 @@ const ConnectedPlayer* DedicatedServer::findPlayer(networking::PeerId peerId) co
     return (it != players_.end()) ? &it->second : nullptr;
 }
 
+const networking::SessionMetadata* DedicatedServer::findSession(const std::string& sessionId) const {
+    auto it = sessions_.find(sessionId);
+    return (it != sessions_.end()) ? &it->second.metadata : nullptr;
+}
+
 void DedicatedServer::handleConnected(networking::PeerId peerId) {
+    if (players_.size() >= config_.maxConnections) {
+        session_->send(peerId,
+                       networking::NetworkChannel::ReliableEvents,
+                       networking::encodeJoinRejected("Servidor cheio (limite de conexões atingido).", nextSequence_++),
+                       true);
+        return;
+    }
+
     ConnectedPlayer player;
     player.peerId = peerId;
     players_[peerId] = player;
@@ -94,18 +115,44 @@ void DedicatedServer::handleConnected(networking::PeerId peerId) {
                    networking::NetworkChannel::ReliableEvents,
                    networking::encodeWelcome(welcome, nextSequence_++),
                    true);
-    core::logInfo("NimboServer: jogador conectado (PeerId=" + std::to_string(peerId) +
+    core::logInfo("NimboServer: cliente conectado (PeerId=" + std::to_string(peerId) +
                   ", total=" + std::to_string(players_.size()) + ").");
 }
 
 void DedicatedServer::handleDisconnected(networking::PeerId peerId) {
+    removePlayerFromSession(peerId, true);
     if (players_.erase(peerId) > 0) {
-        core::logInfo("NimboServer: jogador desconectado (PeerId=" + std::to_string(peerId) +
+        core::logInfo("NimboServer: cliente desconectado (PeerId=" + std::to_string(peerId) +
                       ", total=" + std::to_string(players_.size()) + ").");
     }
 }
 
 void DedicatedServer::handleMessage(const networking::NetworkEvent& event) {
+    // 1. Verifica primeiro se é uma mensagem do protocolo de Lobby + Relay.
+    networking::LobbyMessageType lobbyType{};
+    if (networking::peekLobbyMessageType(event.payload, lobbyType)) {
+        switch (lobbyType) {
+            case networking::LobbyMessageType::CreateSession:
+                handleCreateSession(event.peerId, event.payload);
+                return;
+            case networking::LobbyMessageType::ListSessions:
+                handleListSessions(event.peerId);
+                return;
+            case networking::LobbyMessageType::JoinSession:
+                handleJoinSession(event.peerId, event.payload);
+                return;
+            case networking::LobbyMessageType::LeaveSession:
+                handleLeaveSession(event.peerId);
+                return;
+            case networking::LobbyMessageType::RelayPacket:
+                handleRelayPacket(event.peerId, event.payload);
+                return;
+            default:
+                return;
+        }
+    }
+
+    // 2. Caso contrário, verifica mensagens do protocolo base (ex.: PlayerInput).
     networking::PacketHeader header{};
     if (!networking::peekPacketHeader(event.payload, header)) {
         core::logError("NimboServer: pacote inválido descartado do PeerId=" + std::to_string(event.peerId));
@@ -127,6 +174,211 @@ void DedicatedServer::handleMessage(const networking::NetworkEvent& event) {
         it->second.yaw = input.yaw;
         it->second.pitch = input.pitch;
     }
+}
+
+void DedicatedServer::handleCreateSession(networking::PeerId peerId, const std::vector<std::uint8_t>& payload) {
+    auto playerIt = players_.find(peerId);
+    if (playerIt == players_.end()) return;
+
+    networking::CreateSessionRequest req{};
+    if (!networking::decodeCreateSession(payload, req)) {
+        session_->send(peerId,
+                       networking::NetworkChannel::ReliableEvents,
+                       networking::encodeJoinRejected("Solicitação de criação de sessão inválida.", nextSequence_++),
+                       true);
+        return;
+    }
+
+    if (!playerIt->second.sessionId.empty()) {
+        removePlayerFromSession(peerId, false);
+    }
+
+    ServerSession room;
+    room.metadata.sessionId = generateUniqueSessionId();
+    room.metadata.name = req.name.empty() ? ("Sala " + room.metadata.sessionId) : req.name;
+    room.metadata.gameId = req.gameId;
+    room.metadata.gameVersion = req.gameVersion;
+    room.metadata.mapId = req.mapId;
+    room.metadata.mapHash = req.mapHash;
+    room.metadata.hostPeerId = peerId;
+    room.metadata.playerCount = 1;
+    room.metadata.maxPlayers = std::clamp<std::uint8_t>(req.maxPlayers, 1, config_.maxPlayersPerSession);
+    room.metadata.isPublic = req.isPublic;
+    room.members.insert(peerId);
+
+    const auto metaCopy = room.metadata;
+    sessions_.emplace(metaCopy.sessionId, std::move(room));
+    playerIt->second.sessionId = metaCopy.sessionId;
+
+    session_->send(peerId,
+                   networking::NetworkChannel::ReliableEvents,
+                   networking::encodeSessionCreated(metaCopy, nextSequence_++),
+                   true);
+    if (metaCopy.isPublic) {
+        broadcastSessionEvent(networking::SessionBroadcastAction::Created, metaCopy);
+    }
+    core::logInfo("NimboServer: sessão criada '" + metaCopy.name + "' (ID=" + metaCopy.sessionId +
+                  ", mapa=" + metaCopy.mapId + ", host=" + std::to_string(peerId) + ").");
+}
+
+void DedicatedServer::handleListSessions(networking::PeerId peerId) {
+    std::vector<networking::SessionMetadata> publicas;
+    publicas.reserve(sessions_.size());
+    for (const auto& [_, room] : sessions_) {
+        if (room.metadata.isPublic) {
+            publicas.push_back(room.metadata);
+        }
+    }
+    session_->send(peerId,
+                   networking::NetworkChannel::ReliableEvents,
+                   networking::encodeSessionList(publicas, nextSequence_++),
+                   true);
+}
+
+void DedicatedServer::handleJoinSession(networking::PeerId peerId, const std::vector<std::uint8_t>& payload) {
+    auto playerIt = players_.find(peerId);
+    if (playerIt == players_.end()) return;
+
+    networking::JoinSessionRequest req{};
+    if (!networking::decodeJoinSession(payload, req)) {
+        session_->send(peerId,
+                       networking::NetworkChannel::ReliableEvents,
+                       networking::encodeJoinRejected("Solicitação de entrada inválida.", nextSequence_++),
+                       true);
+        return;
+    }
+
+    auto roomIt = sessions_.find(req.sessionId);
+    if (roomIt == sessions_.end()) {
+        session_->send(peerId,
+                       networking::NetworkChannel::ReliableEvents,
+                       networking::encodeJoinRejected("Sessão não encontrada para o ID informado.", nextSequence_++),
+                       true);
+        return;
+    }
+
+    auto& room = roomIt->second;
+    if (room.members.size() >= room.metadata.maxPlayers) {
+        session_->send(peerId,
+                       networking::NetworkChannel::ReliableEvents,
+                       networking::encodeJoinRejected("Sessão cheia.", nextSequence_++),
+                       true);
+        return;
+    }
+    if (room.metadata.gameId != req.gameId || room.metadata.gameVersion != req.gameVersion) {
+        session_->send(peerId,
+                       networking::NetworkChannel::ReliableEvents,
+                       networking::encodeJoinRejected("Versão ou jogo incompatível com a sessão.", nextSequence_++),
+                       true);
+        return;
+    }
+    if (room.metadata.mapHash != req.mapHash) {
+        session_->send(peerId,
+                       networking::NetworkChannel::ReliableEvents,
+                       networking::encodeJoinRejected("Mapa incompatível (hash diferente do host).", nextSequence_++),
+                       true);
+        return;
+    }
+
+    if (!playerIt->second.sessionId.empty() && playerIt->second.sessionId != req.sessionId) {
+        removePlayerFromSession(peerId, false);
+    }
+
+    room.members.insert(peerId);
+    room.metadata.playerCount = static_cast<std::uint8_t>(room.members.size());
+    playerIt->second.sessionId = room.metadata.sessionId;
+
+    session_->send(peerId,
+                   networking::NetworkChannel::ReliableEvents,
+                   networking::encodeSessionJoined(room.metadata, nextSequence_++),
+                   true);
+    if (room.metadata.isPublic) {
+        broadcastSessionEvent(networking::SessionBroadcastAction::Updated, room.metadata);
+    }
+    core::logInfo("NimboServer: PeerId=" + std::to_string(peerId) + " entrou na sessão " +
+                  room.metadata.sessionId + " (" + std::to_string(room.metadata.playerCount) + "/" +
+                  std::to_string(room.metadata.maxPlayers) + ").");
+}
+
+void DedicatedServer::handleLeaveSession(networking::PeerId peerId) {
+    removePlayerFromSession(peerId, false);
+}
+
+void DedicatedServer::handleRelayPacket(networking::PeerId peerId, const std::vector<std::uint8_t>& payload) {
+    auto playerIt = players_.find(peerId);
+    if (playerIt == players_.end() || playerIt->second.sessionId.empty()) return;
+
+    networking::RelayPacket packet{};
+    if (!networking::decodeRelayPacket(payload, packet)) return;
+
+    // Isolamento estrito: só permite relay para a própria sala do remetente.
+    auto roomIt = sessions_.find(playerIt->second.sessionId);
+    if (roomIt == sessions_.end() || packet.sessionId != roomIt->first) return;
+
+    packet.senderPeerId = peerId;
+    const auto encoded = networking::encodeRelayPacket(packet, nextSequence_++);
+    const auto& room = roomIt->second;
+
+    if (packet.targetPeerId == networking::kInvalidPeerId) {
+        for (const auto memberId : room.members) {
+            if (memberId != peerId) {
+                session_->send(memberId, networking::NetworkChannel::UnreliableState, encoded, false);
+            }
+        }
+    } else if (room.members.contains(packet.targetPeerId) && packet.targetPeerId != peerId) {
+        session_->send(packet.targetPeerId, networking::NetworkChannel::UnreliableState, encoded, false);
+    }
+}
+
+void DedicatedServer::removePlayerFromSession(networking::PeerId peerId, bool /*disconnected*/) {
+    auto playerIt = players_.find(peerId);
+    if (playerIt == players_.end() || playerIt->second.sessionId.empty()) return;
+
+    const std::string sessionId = playerIt->second.sessionId;
+    playerIt->second.sessionId.clear();
+
+    auto roomIt = sessions_.find(sessionId);
+    if (roomIt == sessions_.end()) return;
+
+    auto& room = roomIt->second;
+    const bool eraHost = (room.metadata.hostPeerId == peerId);
+    room.members.erase(peerId);
+
+    if (eraHost || room.members.empty()) {
+        // Na V1, se o host lógico sair, a sala é encerrada e os membros remanescentes são avisados.
+        const auto closedMeta = room.metadata;
+        const auto notice = networking::encodeServerNotice(
+            "A sessão " + sessionId + " foi encerrada pelo host.", nextSequence_++);
+        for (const auto remainingPeer : room.members) {
+            auto it = players_.find(remainingPeer);
+            if (it != players_.end()) it->second.sessionId.clear();
+            session_->send(remainingPeer, networking::NetworkChannel::ReliableEvents, notice, true);
+        }
+        sessions_.erase(roomIt);
+        if (closedMeta.isPublic) {
+            broadcastSessionEvent(networking::SessionBroadcastAction::Closed, closedMeta);
+        }
+        core::logInfo("NimboServer: sessão encerrada (ID=" + sessionId + ").");
+    } else {
+        room.metadata.playerCount = static_cast<std::uint8_t>(room.members.size());
+        if (room.metadata.isPublic) {
+            broadcastSessionEvent(networking::SessionBroadcastAction::Updated, room.metadata);
+        }
+    }
+}
+
+std::string DedicatedServer::generateUniqueSessionId() {
+    for (int i = 0; i < 1000; ++i) {
+        const auto candidate = networking::generateSessionCode(nextSessionSeed_++);
+        if (!sessions_.contains(candidate)) return candidate;
+    }
+    return "SRV-" + std::to_string(nextSessionSeed_++);
+}
+
+void DedicatedServer::broadcastSessionEvent(networking::SessionBroadcastAction action,
+                                            const networking::SessionMetadata& meta) {
+    const auto bytes = networking::encodeSessionBroadcast(action, meta, nextSequence_++);
+    session_->broadcast(networking::NetworkChannel::ReliableEvents, bytes, true);
 }
 
 void DedicatedServer::integratePlayers(float deltaSeconds) {

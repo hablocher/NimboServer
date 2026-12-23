@@ -1,10 +1,12 @@
 /**
  * @file
- * @brief Servidor dedicado autoritativo headless construído sobre a NimboEngine.
- * Gerencia sessões, tick fixo, recebimento de entradas e broadcast de snapshots.
+ * @brief Servidor dedicado V1 (Lobby + Relay por código de sessão) sobre a NimboEngine.
+ * Não requer mapas nem assets: coordena salas, valida compatibilidade (gameId/versão/mapHash),
+ * anuncia sessões criadas e repassa pacotes isolados por sala até 32 conexões (8 por sala).
  */
 #pragma once
 
+#include "nimbo/networking/LobbyProtocol.h"
 #include "nimbo/networking/Networking.h"
 #include "nimbo/networking/Protocol.h"
 
@@ -12,13 +14,16 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace nimbo::server {
 
 /// Parâmetros de execução do servidor dedicado.
 struct ServerConfig {
     std::string name{"NimboServer"};
-    std::uint8_t maxPlayers{8};
+    std::uint16_t maxConnections{networking::kDefaultMaxServerConnections}; ///< Até 32 conexões simultâneas.
+    std::uint8_t maxPlayersPerSession{networking::kMaxPlayersPerSession};    ///< Até 8 jogadores por sessão.
     std::uint16_t port{7777};
     std::uint16_t tickRateHz{20};
     float moveSpeedMetersPerSecond{6.5F};
@@ -27,6 +32,7 @@ struct ServerConfig {
 /// Estado autoritativo mantido pelo servidor para cada cliente conectado.
 struct ConnectedPlayer {
     networking::PeerId peerId{networking::kInvalidPeerId};
+    std::string sessionId{};
     float x{0.0F};
     float y{0.0F};
     float z{0.0F};
@@ -36,22 +42,28 @@ struct ConnectedPlayer {
     networking::PlayerInputPacket lastInput{};
 };
 
+/// Representação interna de uma sala/sessão ativa no servidor de Lobby + Relay.
+struct ServerSession {
+    networking::SessionMetadata metadata{};
+    std::unordered_set<networking::PeerId> members{};
+};
+
 /**
- * @brief Loop autoritativo de tick fixo independente de renderizador ou janela.
- * Aceita qualquer implementação de `INetworkSession` (Loopback em testes ou ENet/UDP em produção).
+ * @brief Servidor headless de tick fixo com suporte a Lobby + Relay por código de sessão.
+ * Aceita qualquer implementação de `INetworkSession` (Loopback em testes, ENet/LAN ou Steam Networking no futuro).
  */
 class DedicatedServer {
 public:
     DedicatedServer(ServerConfig config, std::unique_ptr<networking::INetworkSession> session);
     ~DedicatedServer();
 
-    /// Inicia a hospedagem da sessão autoritativa.
+    /// Inicia a hospedagem do servidor.
     bool start();
 
-    /// Encerra a sessão e limpa o estado dos jogadores conectados.
+    /// Encerra todas as sessões, notifica clientes e desconecta.
     void stop();
 
-    /// Executa um passo autoritativo (drena eventos de rede, integra movimento e envia snapshots).
+    /// Executa um tick fixo (drena eventos de rede, processa lobby/relay e integra movimento básico).
     void tick(float deltaSeconds);
 
     /// Indica se o servidor está ativo.
@@ -60,11 +72,17 @@ public:
     /// Número de ticks executados desde `start()`.
     std::uint32_t currentTick() const noexcept { return currentTick_; }
 
-    /// Quantidade atual de clientes conectados.
+    /// Quantidade atual de clientes conectados ao servidor (limite: `maxConnections`).
     std::size_t playerCount() const noexcept { return players_.size(); }
 
-    /// Consulta o estado autoritativo de um jogador pelo seu PeerId (ou nullptr se ausente).
+    /// Quantidade atual de sessões/salas ativas.
+    std::size_t sessionCount() const noexcept { return sessions_.size(); }
+
+    /// Consulta o estado de um jogador pelo seu PeerId.
     const ConnectedPlayer* findPlayer(networking::PeerId peerId) const;
+
+    /// Consulta os metadados de uma sessão pelo seu código `sessionId`.
+    const networking::SessionMetadata* findSession(const std::string& sessionId) const;
 
     /// Acesso somente leitura à configuração ativa.
     const ServerConfig& config() const noexcept { return config_; }
@@ -73,6 +91,17 @@ private:
     void handleConnected(networking::PeerId peerId);
     void handleDisconnected(networking::PeerId peerId);
     void handleMessage(const networking::NetworkEvent& event);
+
+    void handleCreateSession(networking::PeerId peerId, const std::vector<std::uint8_t>& payload);
+    void handleListSessions(networking::PeerId peerId);
+    void handleJoinSession(networking::PeerId peerId, const std::vector<std::uint8_t>& payload);
+    void handleLeaveSession(networking::PeerId peerId);
+    void handleRelayPacket(networking::PeerId peerId, const std::vector<std::uint8_t>& payload);
+
+    void removePlayerFromSession(networking::PeerId peerId, bool disconnected);
+    std::string generateUniqueSessionId();
+    void broadcastSessionEvent(networking::SessionBroadcastAction action, const networking::SessionMetadata& meta);
+
     void integratePlayers(float deltaSeconds);
     void broadcastSnapshots();
 
@@ -81,7 +110,9 @@ private:
     bool running_{false};
     std::uint32_t currentTick_{0};
     std::uint32_t nextSequence_{1};
+    std::uint64_t nextSessionSeed_{1};
     std::unordered_map<networking::PeerId, ConnectedPlayer> players_{};
+    std::unordered_map<std::string, ServerSession> sessions_{};
 };
 
 } // namespace nimbo::server
