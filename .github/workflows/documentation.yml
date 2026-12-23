@@ -27,7 +27,9 @@ jobs:
 
       - name: Gerar documentação Doxygen
         working-directory: docs
-        run: doxygen Doxyfile
+        run: |
+          mkdir -p ../build/docs
+          doxygen Doxyfile
 
       - name: Preparar artefato do Pages
         uses: actions/upload-pages-artifact@v3
