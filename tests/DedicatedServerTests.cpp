@@ -143,10 +143,18 @@ void testarLobbyERelay() {
     }
     verificar(!intrusoRecebeuRelay, "Relay nunca deve vazar pacotes entre salas diferentes");
 
-    // 6. Queda do host lógico encerra a sala A e mantém a sala B ativa.
+    // 6. Queda do host lógico migra o host para o Cliente A; quando o último sai, a sala fecha.
     hostLogico.disconnect();
     server.tick(0.05F);
-    verificar(server.findSession(codigoSalaA) == nullptr, "Sala A deve ser encerrada quando o host lógico sair");
+    const auto* salaMigrada = server.findSession(codigoSalaA);
+    verificar(salaMigrada != nullptr && salaMigrada->hostPeerId == clienteSalaA.localPeerId() &&
+                  salaMigrada->playerCount == 1,
+              "Sala A deve migrar o host para o Cliente A quando o host lógico sair");
+    verificar(server.sessionCount() == 2, "Ambas as salas devem permanecer ativas após migração");
+
+    clienteSalaA.disconnect();
+    server.tick(0.05F);
+    verificar(server.findSession(codigoSalaA) == nullptr, "Sala A deve ser encerrada quando ficar vazia");
     verificar(server.sessionCount() == 1, "Sala B deve permanecer ativa");
 
     server.stop();
@@ -295,6 +303,25 @@ void testarCaminhosDeErroEEntrada() {
         capServer.tick(0.05F);
 
         verificar(capServer.playerCount() == 2, "Servidor headless com maxConnections=2 deve aceitar 2 clientes");
+
+        // Pacote gigante e flood acima de rate limit devem ser descartados sem derrubar o servidor.
+        std::vector<std::uint8_t> gigante(capCfg.maxPacketBytes + 100, 0xAB);
+        a.send(kHostPeerId, NetworkChannel::UnreliableState, gigante, false);
+        for (std::uint32_t i = 0; i < capCfg.maxPacketsPerSecond + 5; ++i) {
+            a.send(kHostPeerId, NetworkChannel::UnreliableState, encodeListSessions(i + 1), false);
+        }
+        capServer.tick(0.05F);
+        const auto* playerA = capServer.findPlayer(a.localPeerId());
+        verificar(playerA != nullptr && playerA->droppedPackets >= 6,
+                  "Pacotes acima do tamanho máximo ou do rate limit devem ser descartados");
+        // Após 1 segundo, a janela de rate limit é zerada.
+        capServer.tick(0.25F);
+        capServer.tick(0.25F);
+        capServer.tick(0.25F);
+        capServer.tick(0.25F);
+        const auto* playerAAfter = capServer.findPlayer(a.localPeerId());
+        verificar(playerAAfter != nullptr && playerAAfter->packetsInWindow == 0,
+                  "Janela de rate limit deve resetar após 1 segundo");
         capServer.stop();
     }
 }

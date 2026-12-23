@@ -27,6 +27,8 @@ struct ServerConfig {
     std::uint16_t port{7777};
     std::uint16_t tickRateHz{20};
     float moveSpeedMetersPerSecond{6.5F};
+    std::size_t maxPacketBytes{4096};       ///< Tamanho máximo permitido por pacote recebido.
+    std::uint32_t maxPacketsPerSecond{120}; ///< Limite de pacotes por segundo por cliente (anti-flood).
 };
 
 /// Estado autoritativo mantido pelo servidor para cada cliente conectado.
@@ -40,6 +42,9 @@ struct ConnectedPlayer {
     float pitch{0.0F};
     float health{100.0F};
     networking::PlayerInputPacket lastInput{};
+    std::uint32_t packetsInWindow{0};
+    float rateWindowElapsed{0.0F};
+    std::uint32_t droppedPackets{0};
 };
 
 /// Representação interna de uma sala/sessão ativa no servidor de Lobby + Relay.
@@ -91,6 +96,7 @@ private:
     void handleConnected(networking::PeerId peerId);
     void handleDisconnected(networking::PeerId peerId);
     void handleMessage(const networking::NetworkEvent& event);
+    bool checkRateLimit(networking::PeerId peerId, std::size_t payloadSize);
 
     void handleCreateSession(networking::PeerId peerId, const std::vector<std::uint8_t>& payload);
     void handleListSessions(networking::PeerId peerId);

@@ -82,6 +82,13 @@ void DedicatedServer::tick(float deltaSeconds) {
     }
 
     const float clampedDt = std::clamp(deltaSeconds, 0.0F, 0.25F);
+    for (auto& [_, player] : players_) {
+        player.rateWindowElapsed += clampedDt;
+        if (player.rateWindowElapsed >= 1.0F) {
+            player.rateWindowElapsed = 0.0F;
+            player.packetsInWindow = 0;
+        }
+    }
     integratePlayers(clampedDt);
     ++currentTick_;
     broadcastSnapshots();
@@ -127,7 +134,38 @@ void DedicatedServer::handleDisconnected(networking::PeerId peerId) {
     }
 }
 
+bool DedicatedServer::checkRateLimit(networking::PeerId peerId, std::size_t payloadSize) {
+    auto it = players_.find(peerId);
+    if (it == players_.end()) return false;
+    auto& player = it->second;
+
+    if (config_.maxPacketBytes > 0 && payloadSize > config_.maxPacketBytes) {
+        ++player.droppedPackets;
+        if (player.droppedPackets == 1 || (player.droppedPackets % 50) == 0) {
+            core::logWarning("NimboServer: pacote acima do limite descartado (PeerId=" +
+                             std::to_string(peerId) + ", bytes=" + std::to_string(payloadSize) + ").");
+        }
+        return false;
+    }
+
+    if (config_.maxPacketsPerSecond > 0) {
+        ++player.packetsInWindow;
+        if (player.packetsInWindow > config_.maxPacketsPerSecond) {
+            ++player.droppedPackets;
+            if (player.packetsInWindow == config_.maxPacketsPerSecond + 1) {
+                core::logWarning("NimboServer: rate limit excedido pelo PeerId=" + std::to_string(peerId) + ".");
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 void DedicatedServer::handleMessage(const networking::NetworkEvent& event) {
+    if (!checkRateLimit(event.peerId, event.payload.size())) {
+        return;
+    }
+
     // 1. Verifica primeiro se é uma mensagem do protocolo de Lobby + Relay.
     networking::LobbyMessageType lobbyType{};
     if (networking::peekLobbyMessageType(event.payload, lobbyType)) {
@@ -192,6 +230,11 @@ void DedicatedServer::handleCreateSession(networking::PeerId peerId, const std::
     if (!playerIt->second.sessionId.empty()) {
         removePlayerFromSession(peerId, false);
     }
+
+    if (req.name.size() > 64) req.name.resize(64);
+    if (req.gameId.size() > 32) req.gameId.resize(32);
+    if (req.gameVersion.size() > 32) req.gameVersion.resize(32);
+    if (req.mapId.size() > 128) req.mapId.resize(128);
 
     ServerSession room;
     room.metadata.sessionId = generateUniqueSessionId();
@@ -351,21 +394,32 @@ void DedicatedServer::removePlayerFromSession(networking::PeerId peerId, bool /*
     const bool eraHost = (room.metadata.hostPeerId == peerId);
     room.members.erase(peerId);
 
-    if (eraHost || room.members.empty()) {
-        // Na V1, se o host lógico sair, a sala é encerrada e os membros remanescentes são avisados.
+    if (room.members.empty()) {
+        // Último membro saiu: encerra a sala.
         const auto closedMeta = room.metadata;
-        const auto notice = networking::encodeServerNotice(
-            "A sessão " + sessionId + " foi encerrada pelo host.", nextSequence_++);
-        for (const auto remainingPeer : room.members) {
-            auto it = players_.find(remainingPeer);
-            if (it != players_.end()) it->second.sessionId.clear();
-            session_->send(remainingPeer, networking::NetworkChannel::ReliableEvents, notice, true);
-        }
         sessions_.erase(roomIt);
         if (closedMeta.isPublic) {
             broadcastSessionEvent(networking::SessionBroadcastAction::Closed, closedMeta);
         }
         core::logInfo("NimboServer: sessão encerrada (ID=" + sessionId + ").");
+    } else if (eraHost) {
+        // Migração determinística de host: promove o menor PeerId restante na sala.
+        networking::PeerId novoHost = *std::min_element(room.members.begin(), room.members.end());
+        room.metadata.hostPeerId = novoHost;
+        room.metadata.playerCount = static_cast<std::uint8_t>(room.members.size());
+        const auto updatedMeta = room.metadata;
+
+        const auto notice = networking::encodeServerNotice(
+            "O host saiu. Novo host da sessão " + sessionId + ": PeerId " + std::to_string(novoHost) + ".",
+            nextSequence_++);
+        for (const auto remainingPeer : room.members) {
+            session_->send(remainingPeer, networking::NetworkChannel::ReliableEvents, notice, true);
+        }
+        if (updatedMeta.isPublic) {
+            broadcastSessionEvent(networking::SessionBroadcastAction::Updated, updatedMeta);
+        }
+        core::logInfo("NimboServer: host migrado na sessão " + sessionId + " para PeerId=" +
+                      std::to_string(novoHost) + ".");
     } else {
         room.metadata.playerCount = static_cast<std::uint8_t>(room.members.size());
         if (room.metadata.isPublic) {
