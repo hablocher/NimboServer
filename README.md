@@ -26,3 +26,7 @@ O CMake detecta automaticamente `../NimboEngine/build` (ou `../NimboEngine/insta
 ```powershell
 .\build\Debug\NimboServer.exe --name "Santuario LAN" --max-connections 32 --max-players 8 --tick-rate 20 --ticks 5
 ```
+
+## Licença
+
+O **NimboServer** adota o mesmo licenciamento da **NimboEngine**: [PolyForm Noncommercial License 1.0.0](LICENSE). Para detalhes comerciais e avisos adicionais, consulte [COMMERCIAL.md](COMMERCIAL.md) e [NOTICE](NOTICE).

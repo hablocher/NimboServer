@@ -1,10 +1,11 @@
 /**
  * @file
- * @brief Ponto de entrada do servidor dedicado headless NimboServer (V1 Lobby + Relay).
+ * @brief Ponto de entrada do servidor dedicado headless NimboServer (V1 Lobby + Relay sobre UDP/ENet).
  */
 #include "DedicatedServer.h"
 
 #include "nimbo/core/Logger.h"
+#include "nimbo/networking/EnetNetworkSession.h"
 #include "nimbo/networking/LoopbackNetworkSession.h"
 
 #include <algorithm>
@@ -15,6 +16,16 @@
 #include <string>
 #include <string_view>
 #include <thread>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -42,17 +53,30 @@ nimbo::server::ServerConfig lerArgumentos(int argc, char* argv[], int& maxTicks)
 } // namespace
 
 int main(int argc, char* argv[]) {
-    int maxTicks = 0; // 0 = execução contínua até encerramento externo.
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
+    int maxTicks = 0; // 0 = execução contínua até encerramento externo (Ctrl+C).
     const auto config = lerArgumentos(argc, argv, maxTicks);
 
-    // Backend loopback inicial; o transporte UDP (ENet/LAN) ou Steam Networking entra sem alterar DedicatedServer.
-    auto hub = std::make_shared<nimbo::networking::LoopbackNetworkHub>();
-    auto session = std::make_unique<nimbo::networking::LoopbackNetworkSession>(hub, "loopback://nimbo-server");
+    std::unique_ptr<nimbo::networking::INetworkSession> session;
+    if (nimbo::networking::isEnetAvailable()) {
+        session = nimbo::networking::createEnetNetworkSession();
+        nimbo::core::logInfo("NimboServer: usando transporte real UDP (ENet).");
+    } else {
+        auto hub = std::make_shared<nimbo::networking::LoopbackNetworkHub>();
+        session = std::make_unique<nimbo::networking::LoopbackNetworkSession>(hub, "loopback://nimbo-server");
+        nimbo::core::logInfo("NimboServer: ENet desabilitado; usando Loopback em memória.");
+    }
 
     nimbo::server::DedicatedServer server(config, std::move(session));
     if (!server.start()) {
         return 1;
     }
+
+    std::cout << "NimboServer aguardando clientes em 0.0.0.0:" << config.port
+              << " (Ctrl+C para encerrar).\n" << std::flush;
 
     const float fixedDt = 1.0F / static_cast<float>(config.tickRateHz);
     const auto sleepDuration = std::chrono::microseconds(

@@ -258,6 +258,13 @@ void DedicatedServer::handleJoinSession(networking::PeerId peerId, const std::ve
     }
 
     auto& room = roomIt->second;
+    if (room.members.contains(peerId)) {
+        session_->send(peerId,
+                       networking::NetworkChannel::ReliableEvents,
+                       networking::encodeSessionJoined(room.metadata, nextSequence_++),
+                       true);
+        return;
+    }
     if (room.members.size() >= room.metadata.maxPlayers) {
         session_->send(peerId,
                        networking::NetworkChannel::ReliableEvents,
